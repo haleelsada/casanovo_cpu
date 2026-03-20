@@ -4,6 +4,7 @@ import collections
 import heapq
 import itertools
 import logging
+import os
 import warnings
 from typing import Any, Dict, Generator, Iterable, List, Optional, Tuple, Union
 
@@ -11,6 +12,7 @@ import einops
 import lightning.pytorch as pl
 import numpy as np
 import torch
+import torch.nn.functional as F
 from depthcharge.tokenizers import PeptideTokenizer
 
 from .. import config
@@ -226,15 +228,59 @@ class Spec2Pep(pl.LightningModule):
         Compile and quantize the model for improved performance.
         """
         try:
-            # Quantize decoder (gives significant speedup on CPU)
-            self.decoder = torch.quantization.quantize_dynamic(
-                self.decoder, {torch.nn.Linear}, dtype=torch.qint8
-            )
-            logger.info("Quantized decoder successfully.")
-            
+            encoder_quantized = False
+
+            # Disable MHA/Transformer fastpath during quantization to avoid
+            # runtime issues with some PyTorch builds.
+            fastpath_prev = torch.backends.mha.get_fastpath_enabled()
+            try:
+                torch.backends.mha.set_fastpath_enabled(False)
+
+                # Optionally quantize encoder (can provide large CPU gains),
+                # but avoid compiling it afterwards unless explicitly requested.
+                if os.environ.get("CASANOVO_QUANTIZE_ENCODER", "0") == "1":
+                    self.encoder = torch.quantization.quantize_dynamic(
+                        self.encoder, {torch.nn.Linear}, dtype=torch.qint8
+                    )
+                    encoder_quantized = True
+                    logger.info("Quantized encoder successfully.")
+
+                # Quantize decoder (gives significant speedup on CPU)
+                self.decoder = torch.quantization.quantize_dynamic(
+                    self.decoder, {torch.nn.Linear}, dtype=torch.qint8
+                )
+                logger.info("Quantized decoder successfully.")
+            finally:
+                torch.backends.mha.set_fastpath_enabled(fastpath_prev)
+
+            # Quantized Transformer layers can break PyTorch's MHA fastpath
+            # checks (they expect `.weight` tensors on Linear modules).
+            # Keep fastpath disabled at runtime if the encoder was quantized.
+            if encoder_quantized and os.environ.get(
+                "CASANOVO_DISABLE_FASTPATH_ON_QUANT", "1"
+            ) == "1":
+                torch.backends.mha.set_fastpath_enabled(False)
+                logger.info("Disabled torch.backends.mha fastpath (quantized encoder).")
+
             # Compile encoder and decoder
-            self.encoder = torch.compile(self.encoder)
-            self.decoder = torch.compile(self.decoder)
+            compile_mode = os.environ.get("CASANOVO_COMPILE_MODE", "default")
+            compile_encoder = (
+                (not encoder_quantized)
+                or os.environ.get("CASANOVO_COMPILE_QUANTIZED_ENCODER", "0")
+                == "1"
+            )
+            if compile_mode == "default":
+                if compile_encoder:
+                    self.encoder = torch.compile(self.encoder)
+                self.decoder = torch.compile(self.decoder)
+            else:
+                if compile_encoder:
+                    self.encoder = torch.compile(
+                        self.encoder, mode=compile_mode, dynamic=True
+                    )
+                self.decoder = torch.compile(
+                    self.decoder, mode=compile_mode, dynamic=True
+                )
             logger.info("Compiled encoder and decoder successfully.")
         except Exception as e:
             logger.warning(f"Failed to optimize model: {e}")
@@ -313,6 +359,22 @@ class Spec2Pep(pl.LightningModule):
             sequence.
         """
         memories, mem_masks = self.encoder(mzs, intensities)
+
+        # Optional KV-cached greedy decoding for real-time CPU inference.
+        # This path is only enabled for greedy decoding (n_beams == 1) because
+        # it requires maintaining per-layer attention caches.
+        #
+        # Enable via `CASANOVO_KV_CACHE=1` in the environment.
+        if (
+            os.environ.get("CASANOVO_KV_CACHE", "0") == "1"
+            and self.n_beams == 1
+            and self.top_match == 1
+        ):
+            return self._greedy_decode_kv_cache(
+                memories=memories,
+                mem_masks=mem_masks,
+                precursors=precursors,
+            )
 
         # Get device from self for consistent placement
         device = self.device
@@ -430,6 +492,327 @@ class Spec2Pep(pl.LightningModule):
         # Return the peptide with the highest confidence score, within
         # the precursor m/z tolerance if possible.
         return list(self._get_top_peptide(pred_cache))
+
+    def _greedy_decode_kv_cache(
+        self,
+        *,
+        memories: torch.Tensor,
+        mem_masks: torch.Tensor,
+        precursors: torch.Tensor,
+    ) -> List[List[Tuple[float, np.ndarray, str]]]:
+        """
+        Greedy autoregressive decoding with attention KV caching.
+
+        This is intended for CPU inference speedups when `n_beams == 1`.
+        """
+        device = self.device
+        batch = precursors.shape[0]
+        length = self.max_peptide_len + 1
+        vocab = self.vocab_size
+
+        # Unwrap torch.compile()'d modules to access the underlying layers.
+        decoder: PeptideDecoder = getattr(self.decoder, "_orig_mod", self.decoder)
+
+        # Allocate outputs.
+        scores = torch.full(
+            size=(batch, length, vocab),
+            fill_value=torch.nan,
+            device=device,
+        )
+        tokens = torch.zeros(batch, length, dtype=torch.int64, device=device)
+
+        # Create cache for decoded beams.
+        pred_cache = collections.OrderedDict((i, []) for i in range(batch))
+
+        # Initialize cumulative masses (beam=1 => (B,))
+        token_masses = self.token_masses.to(device)
+        cumulative_masses = torch.zeros(batch, dtype=torch.float64, device=device)
+        self._cumulative_masses = cumulative_masses
+        self._batch_size = batch
+        self._beam_size = 1
+
+        # Build per-layer caches.
+        layers = list(decoder.transformer_decoder.layers)
+        caches = self._init_kv_caches(
+            decoder=decoder,
+            layers=layers,
+            memories=memories,
+            mem_masks=mem_masks,
+            max_tgt_len=self.max_peptide_len + 1,
+        )
+
+        try:
+            # 1) First prediction comes from the global token (position 0).
+            global_tokens = torch.zeros(batch, 0, dtype=torch.int64, device=device)
+            x = decoder.global_token_hook(global_tokens, precursors=precursors)[
+                :, None, :
+            ]  # (B, 1, E)
+            x = self._add_positional_encoding(decoder, x, pos_idx=0)
+            x = self._decoder_step_incremental(
+                layers=layers,
+                caches=caches,
+                x=x,
+                mem_masks=mem_masks,
+                cache_pos=0,
+            )
+            logits = decoder.final(x)  # (B, 1, V)
+            scores[:, 0, :] = logits[:, 0, :]
+
+            # Greedy selection for the first amino acid token.
+            next_token = torch.argmax(logits[:, 0, :], dim=1)
+            tokens[:, 0] = next_token
+            self._cumulative_masses = token_masses[next_token]
+
+            # 2) Main decoding loop.
+            finished_beams = torch.zeros(batch, dtype=torch.bool, device=device)
+            discarded_beams = torch.zeros(batch, dtype=torch.bool, device=device)
+            beam_fits_precursor = torch.zeros(batch, dtype=torch.bool, device=device)
+
+            for step in range(0, self.max_peptide_len):
+                (
+                    step_finished,
+                    step_fits_precursor,
+                    step_discarded,
+                ) = self._finish_beams(tokens, precursors, step)
+
+                # Cache peptide predictions from the finished beams (but not
+                # the discarded beams).
+                beams_to_cache = step_finished & ~step_discarded
+                if torch.any(beams_to_cache):
+                    self._cache_finished_beams(
+                        tokens,
+                        scores,
+                        step,
+                        beams_to_cache,
+                        step_fits_precursor,
+                        pred_cache,
+                    )
+
+                finished_beams |= step_finished
+                discarded_beams |= step_discarded
+                beam_fits_precursor |= step_fits_precursor
+
+                finished_beams |= discarded_beams
+                if torch.all(finished_beams):
+                    break
+
+                # Compute logits for the next position (step+1) by processing
+                # the current token (tokens[:, step]) as the next input token.
+                cur_tok = tokens[:, step].unsqueeze(1)  # (B, 1)
+                x = decoder.token_encoder(cur_tok)  # (B, 1, E)
+                x = self._add_positional_encoding(decoder, x, pos_idx=step + 1)
+                x = self._decoder_step_incremental(
+                    layers=layers,
+                    caches=caches,
+                    x=x,
+                    mem_masks=mem_masks,
+                    cache_pos=step + 1,
+                )
+                logits = decoder.final(x)  # (B, 1, V)
+                scores[:, step + 1, :] = logits[:, 0, :]
+
+                active = ~finished_beams
+                if torch.any(active):
+                    # Match the beam-search behavior: avoid selecting the
+                    # padding token (index 0) for subsequent steps.
+                    next_token = torch.argmax(logits[:, 0, 1:], dim=1) + 1
+                    tokens[active, step + 1] = next_token[active]
+                    self._cumulative_masses[active] = (
+                        self._cumulative_masses[active]
+                        + token_masses[next_token[active]]
+                    )
+        finally:
+            for attr in ["_cumulative_masses", "_batch_size", "_beam_size"]:
+                if hasattr(self, attr):
+                    delattr(self, attr)
+
+        return list(self._get_top_peptide(pred_cache))
+
+    def _init_kv_caches(
+        self,
+        *,
+        decoder: PeptideDecoder,
+        layers: List[torch.nn.TransformerDecoderLayer],
+        memories: torch.Tensor,
+        mem_masks: torch.Tensor,
+        max_tgt_len: int,
+    ) -> List[Dict[str, torch.Tensor]]:
+        caches: List[Dict[str, torch.Tensor]] = []
+        for layer in layers:
+            mha = layer.multihead_attn
+            mem_k, mem_v = self._project_kv(mha, memories)
+            n_heads = layer.self_attn.num_heads
+            head_dim = layer.self_attn.embed_dim // n_heads
+            self_k = torch.empty(
+                (memories.shape[0], n_heads, max_tgt_len, head_dim),
+                device=memories.device,
+                dtype=memories.dtype,
+            )
+            self_v = torch.empty(
+                (memories.shape[0], n_heads, max_tgt_len, head_dim),
+                device=memories.device,
+                dtype=memories.dtype,
+            )
+            caches.append(
+                {
+                    "self_k": self_k,
+                    "self_v": self_v,
+                    "mem_k": mem_k,
+                    "mem_v": mem_v,
+                }
+            )
+        return caches
+
+    def _add_positional_encoding(
+        self,
+        decoder: PeptideDecoder,
+        x: torch.Tensor,
+        *,
+        pos_idx: int,
+    ) -> torch.Tensor:
+        pe = getattr(decoder, "positional_encoder", None)
+        if pe is None or isinstance(pe, torch.nn.Identity):
+            return x
+
+        # Fast path for Depthcharge's sinusoidal PositionalEncoder.
+        sin_term = getattr(pe, "sin_term", None)
+        cos_term = getattr(pe, "cos_term", None)
+        if sin_term is None or cos_term is None:
+            return x
+
+        pos = torch.tensor(float(pos_idx), device=x.device, dtype=sin_term.dtype)
+        sin_pos = torch.sin(pos / sin_term.to(device=x.device))
+        cos_pos = torch.cos(pos / cos_term.to(device=x.device))
+        enc = torch.cat([sin_pos, cos_pos], dim=0).to(dtype=x.dtype)
+        return x + enc.view(1, 1, -1)
+
+    def _project_kv(
+        self,
+        mha: torch.nn.MultiheadAttention,
+        x: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Project keys/values for a MultiheadAttention module.
+
+        Returns
+        -------
+        k, v : torch.Tensor
+            Shape (B, H, L, D)
+        """
+        embed_dim = mha.embed_dim
+        w = mha.in_proj_weight
+        b = mha.in_proj_bias
+        k = F.linear(x, w[embed_dim : 2 * embed_dim], b[embed_dim : 2 * embed_dim])
+        v = F.linear(x, w[2 * embed_dim :], b[2 * embed_dim :])
+        k = self._split_heads(k, mha.num_heads)
+        v = self._split_heads(v, mha.num_heads)
+        return k, v
+
+    def _project_qkv_self(
+        self,
+        mha: torch.nn.MultiheadAttention,
+        x: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        embed_dim = mha.embed_dim
+        w = mha.in_proj_weight
+        b = mha.in_proj_bias
+        q = F.linear(x, w[:embed_dim], b[:embed_dim])
+        k = F.linear(x, w[embed_dim : 2 * embed_dim], b[embed_dim : 2 * embed_dim])
+        v = F.linear(x, w[2 * embed_dim :], b[2 * embed_dim :])
+        return (
+            self._split_heads(q, mha.num_heads),
+            self._split_heads(k, mha.num_heads),
+            self._split_heads(v, mha.num_heads),
+        )
+
+    def _project_q_cross(
+        self,
+        mha: torch.nn.MultiheadAttention,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        embed_dim = mha.embed_dim
+        w = mha.in_proj_weight
+        b = mha.in_proj_bias
+        q = F.linear(x, w[:embed_dim], b[:embed_dim])
+        return self._split_heads(q, mha.num_heads)
+
+    def _split_heads(self, x: torch.Tensor, n_heads: int) -> torch.Tensor:
+        # (B, L, E) -> (B, H, L, D)
+        bsz, seqlen, embed_dim = x.shape
+        head_dim = embed_dim // n_heads
+        x = x.view(bsz, seqlen, n_heads, head_dim).transpose(1, 2)
+        return x
+
+    def _merge_heads(self, x: torch.Tensor) -> torch.Tensor:
+        # (B, H, L, D) -> (B, L, E)
+        bsz, n_heads, seqlen, head_dim = x.shape
+        return x.transpose(1, 2).contiguous().view(bsz, seqlen, n_heads * head_dim)
+
+    def _decoder_step_incremental(
+        self,
+        *,
+        layers: List[torch.nn.TransformerDecoderLayer],
+        caches: List[Dict[str, torch.Tensor]],
+        x: torch.Tensor,
+        mem_masks: torch.Tensor,
+        cache_pos: int,
+    ) -> torch.Tensor:
+        """
+        Run a single incremental decoding step for one new position.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Shape (B, 1, E). The embedding for the new position.
+        """
+        for idx, layer in enumerate(layers):
+            cache = caches[idx]
+
+            # Self-attention with KV cache.
+            mha_self = layer.self_attn
+            q, k_new, v_new = self._project_qkv_self(mha_self, x)
+            cache["self_k"][:, :, cache_pos : cache_pos + 1, :] = k_new
+            cache["self_v"][:, :, cache_pos : cache_pos + 1, :] = v_new
+            k_cat = cache["self_k"][:, :, : cache_pos + 1, :]
+            v_cat = cache["self_v"][:, :, : cache_pos + 1, :]
+
+            sa = F.scaled_dot_product_attention(q, k_cat, v_cat, dropout_p=0.0)
+            sa = self._merge_heads(sa)
+            sa = mha_self.out_proj(sa)
+            x = layer.norm1(x + layer.dropout1(sa))
+
+            # Cross-attention (cached memory KV).
+            mha_cross = layer.multihead_attn
+            q_cross = self._project_q_cross(mha_cross, x)
+            mem_k = cache["mem_k"]
+            mem_v = cache["mem_v"]
+
+            # Apply memory padding mask by converting it into an additive mask.
+            attn_mask = None
+            if mem_masks is not None:
+                # mem_masks True means "padding".
+                pad = mem_masks.to(device=x.device)
+                if pad.dtype != torch.bool:
+                    pad = pad.bool()
+                if torch.any(pad):
+                    attn_mask = pad[:, None, None, :].float()
+                    attn_mask = attn_mask.masked_fill(attn_mask > 0, float("-inf"))
+
+            ca = F.scaled_dot_product_attention(
+                q_cross, mem_k, mem_v, attn_mask=attn_mask, dropout_p=0.0
+            )
+            ca = self._merge_heads(ca)
+            ca = mha_cross.out_proj(ca)
+            x = layer.norm2(x + layer.dropout2(ca))
+
+            # Feed-forward.
+            act = getattr(layer, "activation", None)
+            if act is None:
+                act = F.relu
+            ff = layer.linear2(layer.dropout(act(layer.linear1(x))))
+            x = layer.norm3(x + layer.dropout3(ff))
+
+        return x
 
     def _finish_beams(
         self,
