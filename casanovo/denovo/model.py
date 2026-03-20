@@ -65,9 +65,9 @@ class Spec2Pep(pl.LightningModule):
     isotope_error_range : Tuple[int, int]
         Take into account the error introduced by choosing a
         non-monoisotopic peak for fragmentation by not penalizing
-        predicted precursor m/z's that fit the specified isotope error:
-        `abs(calc_mz - (precursor_mz - isotope * 1.00335 / precursor_charge))
-        < precursor_mass_tol`
+        predicted precursor m/z\'s that fit the specified isotope error:
+        ``abs(calc_mz - (precursor_mz - isotope * 1.00335 / precursor_charge))
+        < precursor_mass_tol``
     min_peptide_len : int
         The minimum length of predicted peptides.
     n_beams : int
@@ -221,6 +221,24 @@ class Spec2Pep(pl.LightningModule):
             if idx is not None:
                 self.token_masses[idx] = mass
 
+    def compile_model(self) -> None:
+        """
+        Compile and quantize the model for improved performance.
+        """
+        try:
+            # Quantize decoder (gives significant speedup on CPU)
+            self.decoder = torch.quantization.quantize_dynamic(
+                self.decoder, {torch.nn.Linear}, dtype=torch.qint8
+            )
+            logger.info("Quantized decoder successfully.")
+            
+            # Compile encoder and decoder
+            self.encoder = torch.compile(self.encoder)
+            self.decoder = torch.compile(self.decoder)
+            logger.info("Compiled encoder and decoder successfully.")
+        except Exception as e:
+            logger.warning(f"Failed to optimize model: {e}")
+
     @property
     def device(self) -> torch.device:
         """
@@ -333,12 +351,7 @@ class Spec2Pep(pl.LightningModule):
 
         # Initialize cumulative masses to track peptide masses
         token_masses = self.token_masses.to(device)
-        cumulative_masses = torch.zeros(batch, beam, device=device)
-        for b in range(batch):
-            for s in range(beam):
-                token_idx = tokens[b, 0, s].item()
-                if token_idx < len(token_masses):  # ensure index is valid
-                    cumulative_masses[b, s] = token_masses[token_idx]
+        cumulative_masses = token_masses[tokens[:, 0, :]]
 
         # Make all tensors the right shape for decoding.
         precursors = einops.repeat(precursors, "B L -> (B S) L", S=beam)
@@ -530,58 +543,34 @@ class Spec2Pep(pl.LightningModule):
             idx = torch.nonzero(beams_to_check).squeeze(-1)
 
             # Get the effective token sequences for the current step (without stop tokens).
-            sequences_to_check = []
+            # We vectorize this by zeroing out any stop tokens.
+            sequences_to_check_t = tokens[idx, : step + 1]
+            # Replace stop tokens with 0 (padding)
+            is_stop = sequences_to_check_t == self.stop_token
+            sequences_to_check_t = torch.where(
+                is_stop, torch.zeros_like(sequences_to_check_t), sequences_to_check_t
+            )
+
             charges_to_check = precursor_charges[idx]
 
-            for i, beam_idx in enumerate(idx):
-                seq = tokens[beam_idx, : step + 1]
-                # If the last token is a stop token, remove it.
-                if seq[-1] == self.stop_token:
-                    seq = seq[:-1]
-                sequences_to_check.append(seq)
+            # Batch calculate precursor ions.
+            # The tokenizer requires input on the CPU.
+            recalc_mzs = self.tokenizer.calculate_precursor_ions(
+                sequences_to_check_t.cpu(), charges_to_check.cpu()
+            ).to(device, dtype=torch.float64)
 
-            # Find the maximum sequence length for padding.
-            if sequences_to_check:
-                max_len = max(len(seq) for seq in sequences_to_check)
-                if max_len > 0:
-                    # Create a padded tensor.
-                    padded_sequences = torch.zeros(
-                        len(sequences_to_check),
-                        max_len,
-                        dtype=torch.int64,
-                        device=device,
-                    )
-                    for i, seq in enumerate(sequences_to_check):
-                        if len(seq) > 0:
-                            padded_sequences[i, : len(seq)] = seq
+            # Convert to neutral mass.
+            recalc_neutral_masses = (
+                recalc_mzs - 1.007276
+            ) * charges_to_check.double()
 
-                    # Batch calculate precursor ions.
-                    # The tokenizer requires input on the CPU.
-                    recalc_mzs = self.tokenizer.calculate_precursor_ions(
-                        padded_sequences.cpu(), charges_to_check.cpu()
-                    ).to(device, dtype=torch.float64)
+            # Update cumulative mass with the high-precision value.
+            self._cumulative_masses[idx] = recalc_neutral_masses.to(
+                self._cumulative_masses.dtype
+            )
 
-                    # Convert to neutral mass.
-                    recalc_neutral_masses = (
-                        recalc_mzs - 1.007276
-                    ) * charges_to_check.double()
-
-                    # Update cumulative mass with the high-precision value.
-                    self._cumulative_masses[idx] = recalc_neutral_masses.to(
-                        self._cumulative_masses.dtype
-                    )
-
-                    # This is the recalculated theoretical m/z.
-                    current_mzs = recalc_mzs
-                else:
-                    # If all sequences are empty, set m/z to 0.
-                    current_mzs = torch.zeros(
-                        len(idx), dtype=torch.float64, device=device
-                    )
-            else:
-                current_mzs = torch.zeros(
-                    len(idx), dtype=torch.float64, device=device
-                )
+            # This is the recalculated theoretical m/z.
+            current_mzs = recalc_mzs
 
             precursor_mzs_obs = precursor_mzs[idx].double()
 
@@ -756,19 +745,32 @@ class Spec2Pep(pl.LightningModule):
 
             # Vectorized AA score extraction
             range_tensor = torch.arange(len(pred_tokens), device=device)
-            aa_scores = smx[0, range_tensor, pred_tokens].cpu().numpy()
+            aa_scores_tensor = smx[0, range_tensor, pred_tokens]
 
             # Add explicit score 0 for missing stop token
             if not has_stop_token:
-                aa_scores = np.append(aa_scores, 0)
+                aa_scores_tensor = torch.cat(
+                    [
+                        aa_scores_tensor,
+                        torch.tensor([0.0], device=aa_scores_tensor.device),
+                    ]
+                )
 
             # Calculate the peptide score using the appropriate scoring function
-            peptide_score = _peptide_score(
-                aa_scores, beam_fits_precursor[i].item()
+            peptide_score_val = _peptide_score(
+                aa_scores_tensor, beam_fits_precursor[i]
             )
 
+            # Convert to float for heapq if it's a tensor
+            if isinstance(peptide_score_val, torch.Tensor):
+                peptide_score_val = peptide_score_val.item()
+
             # Omit the stop token from the amino acid-level scores.
-            aa_scores = aa_scores[:-1]
+            aa_scores = aa_scores_tensor.cpu().numpy()
+            if not has_stop_token:
+                aa_scores = aa_scores[:-1]
+            elif has_stop_token:
+                aa_scores = aa_scores[:-1]
             # Add the prediction to the cache (minimum priority queue,
             # maximum the number of beams elements).
             if len(pred_cache[spec_idx]) < self.n_beams:
@@ -779,7 +781,7 @@ class Spec2Pep(pl.LightningModule):
             heapadd(
                 pred_cache[spec_idx],
                 (
-                    peptide_score,
+                    peptide_score_val,
                     np.random.random_sample(),
                     aa_scores,
                     torch.clone(
@@ -1719,10 +1721,10 @@ def _calc_mass_error(
 
 
 def _peptide_score(
-    aa_scores: np.ndarray,
-    fits_precursor_mz: Union[bool, np.ndarray] = True,
-    lengths: Optional[np.ndarray] = None,
-) -> Union[float, np.ndarray]:
+    aa_scores: Union[np.ndarray, torch.Tensor],
+    fits_precursor_mz: Union[bool, np.ndarray, torch.Tensor] = True,
+    lengths: Optional[Union[np.ndarray, torch.Tensor]] = None,
+) -> Union[float, np.ndarray, torch.Tensor]:
     """
     Calculate the peptide-level confidence score from the raw
     amino acid scores.
@@ -1733,49 +1735,81 @@ def _peptide_score(
 
     Parameters
     ----------
-    aa_scores : np.ndarray
+    aa_scores : np.ndarray or torch.Tensor
         A 1D array of amino acid scores for a single peptide, or a 2D
         padded array for a batch of peptides.
-    fits_precursor_mz : bool or np.ndarray
+    fits_precursor_mz : bool, np.ndarray or torch.Tensor
         Flag or array of flags indicating whether predictions fit the
         precursor m/z filter.
-    lengths : Optional[np.ndarray]
+    lengths : Optional[np.ndarray or torch.Tensor]
         An array of peptide lengths, required when `aa_scores` is a 2D
         (batched) array.
 
     Returns
     -------
-    peptide_score : float or np.ndarray
+    peptide_score : float, np.ndarray or torch.Tensor
         The calculated peptide score or an array of scores for the batch.
     """
-    eps = np.finfo(np.float64).eps
+    if isinstance(aa_scores, torch.Tensor):
+        eps = torch.finfo(torch.float64).eps
+        # FAST PATH: de novo inference
+        if aa_scores.ndim == 1:
+            log_scores = torch.log(torch.clamp(aa_scores, eps, 1))
+            peptide_log_score = torch.sum(log_scores)
+            peptide_score = torch.exp(peptide_log_score)
 
-    # FAST PATH: de novo inference
-    if aa_scores.ndim == 1:
-        log_scores = np.log(np.clip(aa_scores, eps, 1))
-        peptide_log_score = np.sum(log_scores)
-        peptide_score = np.exp(peptide_log_score)
-
-        if not fits_precursor_mz:
-            peptide_score -= 1
-        return peptide_score
-
-    # BATCH PATH: database search
-    else:
-        if lengths is None:
-            raise ValueError("`lengths` must be provided for batched input.")
-
-        log_scores = np.log(np.clip(aa_scores, eps, 1))
-        cumsum = np.cumsum(log_scores, axis=1)
-        batch_size = aa_scores.shape[0]
-        idx = np.arange(batch_size)
-        peptide_log_scores = cumsum[idx, np.maximum(lengths - 1, 0)]
-        peptide_scores = np.exp(peptide_log_scores)
-
-        if isinstance(fits_precursor_mz, (bool, np.bool_)):
             if not fits_precursor_mz:
-                peptide_scores -= 1
-        else:
-            peptide_scores[~fits_precursor_mz] -= 1
+                peptide_score -= 1
+            return peptide_score
 
-        return peptide_scores
+        # BATCH PATH: database search
+        else:
+            if lengths is None:
+                raise ValueError("`lengths` must be provided for batched input.")
+
+            log_scores = torch.log(torch.clamp(aa_scores, eps, 1))
+            cumsum = torch.cumsum(log_scores, dim=1)
+            batch_size = aa_scores.shape[0]
+            idx = torch.arange(batch_size, device=aa_scores.device)
+            peptide_log_scores = cumsum[idx, torch.clamp(lengths - 1, min=0)]
+            peptide_scores = torch.exp(peptide_log_scores)
+
+            if isinstance(fits_precursor_mz, bool):
+                if not fits_precursor_mz:
+                    peptide_scores -= 1
+            else:
+                peptide_scores[~fits_precursor_mz] -= 1
+
+            return peptide_scores
+    else:
+        eps = np.finfo(np.float64).eps
+
+        # FAST PATH: de novo inference
+        if aa_scores.ndim == 1:
+            log_scores = np.log(np.clip(aa_scores, eps, 1))
+            peptide_log_score = np.sum(log_scores)
+            peptide_score = np.exp(peptide_log_score)
+
+            if not fits_precursor_mz:
+                peptide_score -= 1
+            return peptide_score
+
+        # BATCH PATH: database search
+        else:
+            if lengths is None:
+                raise ValueError("`lengths` must be provided for batched input.")
+
+            log_scores = np.log(np.clip(aa_scores, eps, 1))
+            cumsum = np.cumsum(log_scores, axis=1)
+            batch_size = aa_scores.shape[0]
+            idx = np.arange(batch_size)
+            peptide_log_scores = cumsum[idx, np.maximum(lengths - 1, 0)]
+            peptide_scores = np.exp(peptide_log_scores)
+
+            if isinstance(fits_precursor_mz, (bool, np.bool_)):
+                if not fits_precursor_mz:
+                    peptide_scores -= 1
+            else:
+                peptide_scores[~fits_precursor_mz] -= 1
+
+            return peptide_scores
